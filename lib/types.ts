@@ -25,6 +25,8 @@ export interface Profile {
   waterGoalGlasses: number;
   timerSoundEnabled: boolean;
   timerVibrateEnabled: boolean;
+  userName?: string;
+  onboardingCompleted?: boolean;
 }
 
 export interface ActiveTimerState {

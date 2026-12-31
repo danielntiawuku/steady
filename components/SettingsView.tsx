@@ -78,6 +78,7 @@ export function SettingsView({
   const [resetOpen, setResetOpen] = useState(false);
   const [fallbackExportText, setFallbackExportText] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [nameDraft, setNameDraft] = useState(data.profile.userName ?? '');
 
   const nativeNotifs = isNativeNotificationAvailable();
   const storageLabel = getStorageBackendLabel();
@@ -274,6 +275,44 @@ export function SettingsView({
             <h2 className="font-display text-xl font-medium text-ink">Routine preferences</h2>
 
             <div>
+              <label
+                htmlFor="settings-user-name"
+                className="block text-[13px] font-medium text-ink-muted mb-1.5"
+              >
+                Your name
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="settings-user-name"
+                  type="text"
+                  maxLength={40}
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  placeholder="First name or nickname"
+                  className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-cream border border-hairline-strong px-3.5 text-[14px] text-ink placeholder:text-ink-soft focus:outline-none focus:ring-2 focus:ring-sage"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cleaned = nameDraft.trim().slice(0, 40);
+                    if (!cleaned) {
+                      setNameDraft(data.profile.userName ?? '');
+                      onNotify('Name cannot be empty — kept your saved name.');
+                      return;
+                    }
+                    onUpdateProfile({ userName: cleaned, onboardingCompleted: true });
+                  }}
+                  className="min-h-[44px] px-4 rounded-xl bg-sage text-cream text-[13px] font-medium hover:bg-sage-hover transition-colors whitespace-nowrap shrink-0"
+                >
+                  Save
+                </button>
+              </div>
+              <p className="text-[12px] text-ink-soft mt-1">
+                Kept safe across refreshes, resets, and older backups.
+              </p>
+            </div>
+
+            <div className="pt-2 border-t border-hairline">
               <label
                 htmlFor="start-date"
                 className="block text-[13px] font-medium text-ink-muted mb-1.5"

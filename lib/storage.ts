@@ -151,6 +151,8 @@ export function createDefaultData(): AppData {
       waterGoalGlasses: 8,
       timerSoundEnabled: true,
       timerVibrateEnabled: true,
+      userName: '',
+      onboardingCompleted: false,
     },
     days: {},
     activities: [],
@@ -247,6 +249,9 @@ function migrateAppDataWithStats(raw: unknown): { data: AppData; stats: Migratio
   if (typeof profile.timerVibrateEnabled !== 'boolean') {
     profile.timerVibrateEnabled = true;
   }
+  profile.userName =
+    typeof profile.userName === 'string' ? profile.userName.trim().slice(0, 40) : '';
+  profile.onboardingCompleted = Boolean(profile.onboardingCompleted);
 
   const days: Record<string, DayRecord> = {};
   if (candidate.days && typeof candidate.days === 'object') {
@@ -676,9 +681,18 @@ export function mergeAppData(current: AppData, incoming: AppData): AppData {
     }
   }
 
+  const mergedUserName = (current.profile.userName?.trim() || incoming.profile.userName?.trim() || '').slice(0, 40);
+  const mergedOnboarding = Boolean(
+    current.profile.onboardingCompleted || incoming.profile.onboardingCompleted
+  );
+
   return {
     schemaVersion: SCHEMA_VERSION,
-    profile: current.profile,
+    profile: {
+      ...current.profile,
+      userName: mergedUserName,
+      onboardingCompleted: mergedOnboarding,
+    },
     days: mergedDays,
     activities: mergedActivities,
     measurements: mergedMeasurements,

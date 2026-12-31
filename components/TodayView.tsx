@@ -89,7 +89,13 @@ export function TodayView({
     }));
   };
 
-  const greeting = selectedDate === todayKey ? getGreetingByHour() : formatFriendlyDate(selectedDate, todayKey);
+  const displayName = data.profile.userName?.trim();
+  const greeting =
+    selectedDate === todayKey
+      ? displayName
+        ? `${getGreetingByHour()}, ${displayName}`
+        : getGreetingByHour()
+      : formatFriendlyDate(selectedDate, todayKey);
 
   return (
     <div className="space-y-6 lg:space-y-8">

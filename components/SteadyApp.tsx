@@ -56,6 +56,7 @@ import type {
 import { ExerciseView } from './ExerciseView';
 import { MealPickerModal } from './MealPickerModal';
 import { MealsView } from './MealsView';
+import { OnboardingView } from './OnboardingView';
 import { ProgressView } from './ProgressView';
 import { SettingsView } from './SettingsView';
 import { TodayView } from './TodayView';
@@ -148,12 +149,14 @@ export function SteadyApp() {
           rawBackup: loaded.corruptBackupRaw,
         });
       }
-      // Request notification permissions right away on Android & schedule active reminders immediately
-      void initializeAlarmPermissionsOnStartup(loaded.data.reminders).then((perm) => {
-        if (!active || perm.mode !== 'native') return;
-        if (perm.message) setReminderStatus(perm.message);
-        setNeedsExactAlarmPermission(perm.notificationsGranted && !perm.exactAlarmGranted);
-      });
+      // Request notification permissions right away on Android once onboarding is complete
+      if (loaded.data.profile.onboardingCompleted) {
+        void initializeAlarmPermissionsOnStartup(loaded.data.reminders).then((perm) => {
+          if (!active || perm.mode !== 'native') return;
+          if (perm.message) setReminderStatus(perm.message);
+          setNeedsExactAlarmPermission(perm.notificationsGranted && !perm.exactAlarmGranted);
+        });
+      }
     });
     return () => {
       active = false;
@@ -497,8 +500,19 @@ export function SteadyApp() {
       if (mode === 'replace') {
         void saveUndoSnapshot(prev).then(() => setHasUndoSnapshot(true));
         void cancelTimerFinishNotification();
-        setData(incoming);
-        persist(incoming);
+        // Never wipe the user's name if restoring an older backup that didn't include one
+        const safeIncoming: AppData = {
+          ...incoming,
+          profile: {
+            ...incoming.profile,
+            userName: incoming.profile.userName?.trim() || prev.profile.userName?.trim() || '',
+            onboardingCompleted: Boolean(
+              incoming.profile.onboardingCompleted || prev.profile.onboardingCompleted
+            ),
+          },
+        };
+        setData(safeIncoming);
+        persist(safeIncoming);
         showToast('Backup restored (undo available)');
         return;
       }
@@ -517,11 +531,41 @@ export function SteadyApp() {
     }
     void cancelTimerFinishNotification();
     const fresh = createDefaultData();
+    // Preserve user name and onboarding status per our no-data-loss policy
+    if (prev?.profile.userName?.trim()) {
+      fresh.profile.userName = prev.profile.userName.trim();
+      fresh.profile.onboardingCompleted = true;
+    }
     setData(fresh);
     persist(fresh);
     setSelectedDate(toDateKey());
     showToast('Journal reset (undo available in Settings)');
   }, [persist, showToast]);
+
+  const handleCompleteOnboarding = useCallback(
+    (userName: string) => {
+      const prev = dataRef.current;
+      if (!prev) return;
+      const cleaned = userName.trim().slice(0, 40);
+      const next: AppData = {
+        ...prev,
+        profile: {
+          ...prev.profile,
+          userName: cleaned,
+          onboardingCompleted: true,
+        },
+      };
+      setData(next);
+      persist(next);
+      showToast(`Welcome, ${cleaned}!`);
+      void initializeAlarmPermissionsOnStartup(next.reminders).then((perm) => {
+        if (perm.mode !== 'native') return;
+        if (perm.message) setReminderStatus(perm.message);
+        setNeedsExactAlarmPermission(perm.notificationsGranted && !perm.exactAlarmGranted);
+      });
+    },
+    [persist, showToast]
+  );
 
   const handleUndoLastChange = useCallback(() => {
     void loadUndoSnapshot().then((snapshot) => {
@@ -562,6 +606,15 @@ export function SteadyApp() {
           <p className="text-[13px] text-ink-muted mt-1">Opening your journal…</p>
         </div>
       </div>
+    );
+  }
+
+  if (!data.profile.onboardingCompleted) {
+    return (
+      <OnboardingView
+        initialName={data.profile.userName ?? ''}
+        onComplete={handleCompleteOnboarding}
+      />
     );
   }
 
