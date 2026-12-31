@@ -569,7 +569,7 @@ export function SteadyApp() {
   return (
     <div className="min-h-screen bg-cream text-ink flex flex-col">
       {/* Desktop: clean 3-zone top bar */}
-      <header className="sticky top-0 z-30 bg-cream/92 backdrop-blur-md border-b border-hairline pt-safe">
+      <header className="bg-cream border-b border-hairline pt-safe">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 lg:h-16 flex items-center justify-between gap-8">
           <button
             type="button"
