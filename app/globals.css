@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-cream: #f7f5ef;
+  --color-linen: #efece3;
+  --color-paper: #ffffff;
+  --color-hairline: #e3dfd3;
+  --color-hairline-strong: #d4cfbf;
+  --color-ink: #232a24;
+  --color-ink-muted: #566057;
+  --color-ink-soft: #6e786f;
+  --color-sage: #3e6250;
+  --color-sage-hover: #335243;
+  --color-sage-soft: #e6efea;
+  --color-sage-border: #c5d6cc;
+  --color-morning: #9a7032;
+  --color-morning-soft: #f5efe3;
+  --color-danger: #9c3b34;
+  --color-danger-soft: #f7eae8;
+
+  --font-display: var(--font-fraunces), Georgia, serif;
+  --font-sans: var(--font-dm-sans), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  background-color: #f7f5ef;
+  color: #232a24;
+  font-family: var(--font-dm-sans), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-display {
+  font-family: var(--font-fraunces), Georgia, serif;
+}
+
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.375rem);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* Crisp custom scrollbars on desktop */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

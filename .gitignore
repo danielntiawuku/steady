@@ -1,0 +1,15 @@
+node_modules/
+.next/
+out/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+*.jks
+*.keystore
+*.apk
+tsconfig.tsbuildinfo
+.aistudio/
+.vscode/
+.antigravity/

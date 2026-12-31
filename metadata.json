@@ -1,0 +1,6 @@
+{
+  "name": "Steady",
+  "description": "A private, offline-first daily wellness journal for balanced meals, gentle movement, hydration, and steady habits.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
