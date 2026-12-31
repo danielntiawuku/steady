@@ -81,6 +81,22 @@ jobs:
           if [ ! -d "android" ]; then npx cap add android; fi
           npx cap sync android
 
+      - name: Ensure Android exact alarm & vibration permissions
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          for PERM in \
+            "android.permission.POST_NOTIFICATIONS" \
+            "android.permission.SCHEDULE_EXACT_ALARM" \
+            "android.permission.VIBRATE" \
+            "android.permission.WAKE_LOCK" \
+            "android.permission.RECEIVE_BOOT_COMPLETED"
+          do
+            if ! grep -q "$PERM" "$MANIFEST"; then
+              sed -i "s|</manifest>|    <uses-permission android:name=\"${PERM}\" />\n</manifest>|" "$MANIFEST"
+            fi
+          done
+          grep "uses-permission" "$MANIFEST"
+
       - name: Bump Android versionCode and versionName
         run: |
           VERSION_CODE="${{ github.run_number }}"

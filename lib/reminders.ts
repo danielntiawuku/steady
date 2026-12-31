@@ -6,7 +6,10 @@ const REMINDER_CHANNEL_ID = 'steady-reminders';
 let timerOpSeq = 0;
 
 interface CapacitorLocalNotificationsPlugin {
+  checkPermissions?: () => Promise<{ display: string }>;
   requestPermissions: () => Promise<{ display: string }>;
+  checkExactNotificationSetting?: () => Promise<{ exact_alarm: string }>;
+  changeExactNotificationSetting?: () => Promise<{ exact_alarm: string }>;
   getPending: () => Promise<{ notifications: { id: number }[] }>;
   cancel: (options: { notifications: { id: number }[] }) => Promise<void>;
   createChannel?: (options: {
@@ -237,5 +240,89 @@ export async function cancelTimerFinishNotification(): Promise<void> {
     await plugin.cancel({ notifications: [{ id: TIMER_NOTIFICATION_ID }] });
   } catch {
     // Ignore cancel errors
+  }
+}
+
+export interface StartupAlarmPermissionResult {
+  mode: 'native' | 'web';
+  notificationsGranted: boolean;
+  exactAlarmGranted: boolean;
+  message?: string;
+}
+
+/**
+ * Runs immediately when Steady opens on Android:
+ * 1. Requests notification permission right away so reminders and timer alarms work on first day.
+ * 2. Syncs the default daily reminders immediately (no need to toggle one in Settings first).
+ * 3. Checks Android 12+ exact alarm permission so alarms fire right on time.
+ */
+export async function initializeAlarmPermissionsOnStartup(
+  reminders: Reminder[]
+): Promise<StartupAlarmPermissionResult> {
+  const plugin = getLocalNotificationsPlugin();
+  if (!plugin) {
+    return {
+      mode: 'web',
+      notificationsGranted: false,
+      exactAlarmGranted: true,
+    };
+  }
+
+  try {
+    let displayStatus = 'prompt';
+    if (typeof plugin.checkPermissions === 'function') {
+      const checked = await plugin.checkPermissions();
+      displayStatus = checked.display;
+    }
+    if (displayStatus !== 'granted') {
+      const requested = await plugin.requestPermissions();
+      displayStatus = requested.display;
+    }
+
+    const notificationsGranted = displayStatus === 'granted';
+    let exactAlarmGranted = true;
+    if (typeof plugin.checkExactNotificationSetting === 'function') {
+      try {
+        const exact = await plugin.checkExactNotificationSetting();
+        exactAlarmGranted = exact.exact_alarm === 'granted';
+      } catch {
+        exactAlarmGranted = true;
+      }
+    }
+
+    let message: string | undefined;
+    if (notificationsGranted) {
+      const syncRes = await syncRemindersWithDevice(reminders);
+      message = syncRes.message;
+    } else {
+      message = 'Allow notifications in Android settings so reminders and timer alarms can ring.';
+    }
+
+    return {
+      mode: 'native',
+      notificationsGranted,
+      exactAlarmGranted,
+      message,
+    };
+  } catch {
+    return {
+      mode: 'native',
+      notificationsGranted: false,
+      exactAlarmGranted: true,
+      message: 'Could not check notification permissions right now.',
+    };
+  }
+}
+
+export async function openExactAlarmSettings(): Promise<boolean> {
+  const plugin = getLocalNotificationsPlugin();
+  if (!plugin || typeof plugin.changeExactNotificationSetting !== 'function') {
+    return false;
+  }
+  try {
+    const res = await plugin.changeExactNotificationSetting();
+    return res.exact_alarm === 'granted';
+  } catch {
+    return false;
   }
 }

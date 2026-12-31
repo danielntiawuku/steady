@@ -14,6 +14,8 @@ import {
 import { toDateKey } from '@/lib/date-utils';
 import {
   cancelTimerFinishNotification,
+  initializeAlarmPermissionsOnStartup,
+  openExactAlarmSettings,
   scheduleTimerFinishNotification,
   syncRemindersWithDevice,
 } from '@/lib/reminders';
@@ -87,6 +89,7 @@ export function SteadyApp() {
     message: string;
     rawBackup?: string;
   } | null>(null);
+  const [needsExactAlarmPermission, setNeedsExactAlarmPermission] = useState(false);
   const [hasUndoSnapshot, setHasUndoSnapshot] = useState(false);
   const [miniNowMs, setMiniNowMs] = useState(() => Date.now());
   const toastTimerRef = useRef<number | null>(null);
@@ -145,6 +148,12 @@ export function SteadyApp() {
           rawBackup: loaded.corruptBackupRaw,
         });
       }
+      // Request notification permissions right away on Android & schedule active reminders immediately
+      void initializeAlarmPermissionsOnStartup(loaded.data.reminders).then((perm) => {
+        if (!active || perm.mode !== 'native') return;
+        if (perm.message) setReminderStatus(perm.message);
+        setNeedsExactAlarmPermission(perm.notificationsGranted && !perm.exactAlarmGranted);
+      });
     });
     return () => {
       active = false;
@@ -643,6 +652,40 @@ export function SteadyApp() {
             >
               Dismiss
             </button>
+          </div>
+        ) : null}
+
+        {needsExactAlarmPermission ? (
+          <div
+            role="status"
+            className="mb-4 rounded-2xl bg-sage-soft border border-sage-border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[13px] text-ink"
+          >
+            <span>
+              Allow <strong>Alarms &amp; reminders</strong> permission so workout timers and daily reminders ring right on time.
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void openExactAlarmSettings().then((granted) => {
+                    if (granted) {
+                      setNeedsExactAlarmPermission(false);
+                      showToast('Exact alarms enabled — timers ring right on time.');
+                    }
+                  });
+                }}
+                className="min-h-[34px] px-3 rounded-lg bg-sage text-cream text-[12px] font-medium hover:bg-sage-hover"
+              >
+                Allow exact alarms
+              </button>
+              <button
+                type="button"
+                onClick={() => setNeedsExactAlarmPermission(false)}
+                className="min-h-[34px] px-2 text-[12px] font-medium text-ink-muted hover:text-ink"
+              >
+                Later
+              </button>
+            </div>
           </div>
         ) : null}
 
