@@ -235,6 +235,7 @@ export function ResilientImage({ src, alt, className = '', fallbackLabel }: Resi
   }
 
   return (
+    // eslint-disable-next-line @next/next/no-img-element
     <img
       src={src}
       alt={alt}

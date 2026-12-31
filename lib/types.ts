@@ -23,6 +23,19 @@ export interface Profile {
   waistUnit: WaistUnit;
   showWeightTracking: boolean;
   waterGoalGlasses: number;
+  timerSoundEnabled: boolean;
+  timerVibrateEnabled: boolean;
+}
+
+export interface ActiveTimerState {
+  mode: 'countdown' | 'stopwatch';
+  targetMinutes: number;
+  timerType: ActivityType;
+  isRunning: boolean;
+  startedAtMs: number | null;
+  baseElapsedMs: number;
+  finishedNotified: boolean;
+  dateKey: string;
 }
 
 export interface MealEntry {
@@ -86,6 +99,9 @@ export interface AppData {
   activities: ActivityLog[];
   measurements: Measurement[];
   reminders: Reminder[];
+  activeTimer?: ActiveTimerState | null;
+  checkedStrengthMoves?: string[];
+  strengthRounds?: number;
 }
 
 export interface MealOption {

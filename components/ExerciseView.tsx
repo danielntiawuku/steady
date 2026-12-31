@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { Check, Minus, Pause, Play, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { BellRing, Check, Minus, Pause, Play, Plus, RotateCcw, Trash2, Volume2, VolumeX } from 'lucide-react';
 import {
   getActivityTypeLabel,
   getCurrentPhase,
@@ -13,14 +13,26 @@ import {
   STRENGTH_ROUND_MOVES,
   WEEKLY_ACTIVE_GOAL_MINUTES,
 } from '@/lib/routine-data';
-import type { ActivityLog, ActivityType, AppData } from '@/lib/types';
+import {
+  computeTimerElapsedMs,
+  getCountdownRemainingMs,
+  isCountdownComplete,
+} from '@/lib/timer-alert';
+import type { ActiveTimerState, ActivityLog, ActivityType, AppData, Profile } from '@/lib/types';
 import { DrawerModal, ProgressRing } from './ui-primitives';
 
 interface ExerciseViewProps {
   data: AppData;
   selectedDate: string;
+  timerNotice: string | null;
   onAddActivity: (entry: Omit<ActivityLog, 'id' | 'createdAt'>) => void;
   onDeleteActivity: (id: string) => void;
+  onUpdateTimer: (next: ActiveTimerState | null) => void;
+  onStartPauseTimer: (currentOrDraft: ActiveTimerState) => void;
+  onResetTimer: () => void;
+  onSaveTimer: (timer: ActiveTimerState, elapsedMs: number) => void;
+  onUpdateStrengthState: (patch: { checkedStrengthMoves?: string[]; strengthRounds?: number }) => void;
+  onUpdateProfile: (patch: Partial<Profile>) => void;
 }
 
 const PRESET_MINUTES = [10, 15, 20, 25, 30];
@@ -32,18 +44,30 @@ const ACTIVITY_TYPES: { id: ActivityType; label: string }[] = [
   { id: 'other', label: 'Gentle move' },
 ];
 
-function formatTimerClock(ms: number): string {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSeconds / 60);
-  const secs = totalSeconds % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+function formatTimerClock(totalMs: number): string {
+  const safeMs = Math.max(0, totalMs);
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 export function ExerciseView({
   data,
   selectedDate,
+  timerNotice,
   onAddActivity,
   onDeleteActivity,
+  onUpdateTimer,
+  onStartPauseTimer,
+  onResetTimer,
+  onSaveTimer,
+  onUpdateStrengthState,
+  onUpdateProfile,
 }: ExerciseViewProps) {
   const todayKey = toDateKey();
   const { weekNumber, phase: activePhase } = getCurrentPhase(data.profile.programStartDate, todayKey);
@@ -56,81 +80,49 @@ export function ExerciseView({
     .filter((a) => weekDaySet.has(a.date))
     .sort((a, b) => (a.date === b.date ? b.createdAt.localeCompare(a.createdAt) : b.date.localeCompare(a.date)));
 
-  // Drift-resistant timer state
-  const [timerMode, setTimerMode] = useState<'countdown' | 'stopwatch'>('countdown');
-  const [targetMinutes, setTargetMinutes] = useState(activePhase.walkingMinutes);
-  const [timerType, setTimerType] = useState<ActivityType>('walk');
-  const [isRunning, setIsRunning] = useState(false);
-  const [elapsedMs, setElapsedMs] = useState(0);
-  const startedAtRef = useRef<number | null>(null);
-  const baseElapsedRef = useRef<number>(0);
+  // Active timer is persisted in AppData so closing the app, refreshing, or switching tabs never stops/loses it.
+  const timer: ActiveTimerState = data.activeTimer ?? {
+    mode: 'countdown',
+    targetMinutes: activePhase.walkingMinutes,
+    timerType: 'walk',
+    isRunning: false,
+    startedAtMs: null,
+    baseElapsedMs: 0,
+    finishedNotified: false,
+    dateKey: selectedDate,
+  };
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!isRunning) return;
-    const tick = () => {
-      if (startedAtRef.current === null) return;
-      const nowElapsed = baseElapsedRef.current + (Date.now() - startedAtRef.current);
-      if (timerMode === 'countdown' && nowElapsed >= targetMinutes * 60 * 1000) {
-        setElapsedMs(targetMinutes * 60 * 1000);
-        baseElapsedRef.current = targetMinutes * 60 * 1000;
-        startedAtRef.current = null;
-        setIsRunning(false);
-        return;
-      }
-      setElapsedMs(nowElapsed);
-    };
+    if (!timer.isRunning) return;
+    const tick = () => setNowMs(Date.now());
     const interval = window.setInterval(tick, 250);
-    return () => window.clearInterval(interval);
-  }, [isRunning, timerMode, targetMinutes]);
-
-  const handleStartPause = () => {
-    if (isRunning) {
-      if (startedAtRef.current !== null) {
-        baseElapsedRef.current += Date.now() - startedAtRef.current;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
       }
-      startedAtRef.current = null;
-      setIsRunning(false);
-    } else {
-      if (timerMode === 'countdown' && elapsedMs >= targetMinutes * 60 * 1000) {
-        baseElapsedRef.current = 0;
-        setElapsedMs(0);
-      }
-      startedAtRef.current = Date.now();
-      setIsRunning(true);
-    }
-  };
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [timer.isRunning]);
 
-  const handleResetTimer = () => {
-    setIsRunning(false);
-    startedAtRef.current = null;
-    baseElapsedRef.current = 0;
-    setElapsedMs(0);
-  };
-
-  const handleSaveTimer = () => {
-    const minutes = Math.max(1, Math.round(elapsedMs / 60000));
-    onAddActivity({
-      date: selectedDate,
-      type: timerType,
-      minutes,
-      note: timerMode === 'countdown' ? `${targetMinutes} min session timer` : 'Stopwatch session',
-    });
-    handleResetTimer();
-  };
-
+  const elapsedMs = computeTimerElapsedMs(timer, nowMs);
+  const isComplete = isCountdownComplete(timer, nowMs);
   const displayedMs =
-    timerMode === 'countdown'
-      ? Math.max(0, targetMinutes * 60 * 1000 - elapsedMs)
-      : elapsedMs;
+    timer.mode === 'countdown' ? getCountdownRemainingMs(timer, nowMs) : elapsedMs;
 
-  // Strength round interactive checklist
-  const [checkedMoves, setCheckedMoves] = useState<string[]>([]);
-  const [strengthRounds, setStrengthRounds] = useState(activePhase.defaultRounds);
+  const checkedMoves = data.checkedStrengthMoves ?? [];
+  const strengthRounds = data.strengthRounds ?? activePhase.defaultRounds;
 
   const toggleMove = (id: string) => {
-    setCheckedMoves((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    const next = checkedMoves.includes(id)
+      ? checkedMoves.filter((item) => item !== id)
+      : [...checkedMoves, id];
+    onUpdateStrengthState({ checkedStrengthMoves: next });
   };
 
   const handleLogStrength = () => {
@@ -142,7 +134,7 @@ export function ExerciseView({
       rounds: strengthRounds,
       note: `${strengthRounds} gentle round${strengthRounds === 1 ? '' : 's'} at home`,
     });
-    setCheckedMoves([]);
+    onUpdateStrengthState({ checkedStrengthMoves: [] });
   };
 
   // Manual logger modal
@@ -164,6 +156,15 @@ export function ExerciseView({
     setManualNote('');
     setManualOpen(false);
   };
+
+  const alarmSummary =
+    data.profile.timerSoundEnabled && data.profile.timerVibrateEnabled
+      ? 'Sound & vibrate on'
+      : data.profile.timerSoundEnabled
+        ? 'Sound on'
+        : data.profile.timerVibrateEnabled
+          ? 'Vibrate on'
+          : 'Silent alarm';
 
   return (
     <div className="space-y-6">
@@ -236,11 +237,18 @@ export function ExerciseView({
               <button
                 type="button"
                 onClick={() => {
-                  handleResetTimer();
-                  setTimerMode('countdown');
+                  onUpdateTimer({
+                    ...timer,
+                    mode: 'countdown',
+                    isRunning: false,
+                    startedAtMs: null,
+                    baseElapsedMs: 0,
+                    finishedNotified: false,
+                    dateKey: selectedDate,
+                  });
                 }}
                 className={`px-3 min-h-[34px] rounded-[10px] text-[12px] font-medium transition-colors whitespace-nowrap ${
-                  timerMode === 'countdown' ? 'bg-paper text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
+                  timer.mode === 'countdown' ? 'bg-paper text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 Countdown
@@ -248,11 +256,18 @@ export function ExerciseView({
               <button
                 type="button"
                 onClick={() => {
-                  handleResetTimer();
-                  setTimerMode('stopwatch');
+                  onUpdateTimer({
+                    ...timer,
+                    mode: 'stopwatch',
+                    isRunning: false,
+                    startedAtMs: null,
+                    baseElapsedMs: 0,
+                    finishedNotified: false,
+                    dateKey: selectedDate,
+                  });
                 }}
                 className={`px-3 min-h-[34px] rounded-[10px] text-[12px] font-medium transition-colors whitespace-nowrap ${
-                  timerMode === 'stopwatch' ? 'bg-paper text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
+                  timer.mode === 'stopwatch' ? 'bg-paper text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 Stopwatch
@@ -266,9 +281,14 @@ export function ExerciseView({
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setTimerType(t.id)}
+                onClick={() =>
+                  onUpdateTimer({
+                    ...timer,
+                    timerType: t.id,
+                  })
+                }
                 className={`min-h-[38px] px-3 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap border ${
-                  timerType === t.id
+                  timer.timerType === t.id
                     ? 'bg-sage-soft border-sage-border text-sage'
                     : 'bg-cream border-hairline text-ink-muted hover:text-ink'
                 }`}
@@ -278,8 +298,16 @@ export function ExerciseView({
             ))}
           </div>
 
+          {/* Complete banner */}
+          {isComplete ? (
+            <div className="mt-4 rounded-2xl bg-sage-soft border border-sage-border px-4 py-3 flex items-center gap-2.5 text-[13px] text-sage font-medium">
+              <BellRing className="w-4 h-4 shrink-0" />
+              <span>Session complete — tap &ldquo;Save to log&rdquo; to keep it in your journal.</span>
+            </div>
+          ) : null}
+
           {/* Big clock readout */}
-          <div className="my-7 text-center">
+          <div className="my-6 text-center">
             <div
               className="font-mono text-6xl sm:text-7xl font-medium tracking-tight tabular-nums text-ink select-none"
               aria-live="off"
@@ -287,26 +315,34 @@ export function ExerciseView({
               {formatTimerClock(displayedMs)}
             </div>
             <p className="text-[13px] text-ink-muted mt-2">
-              {timerMode === 'countdown'
-                ? `${targetMinutes} minute ${getActivityTypeLabel(timerType).toLowerCase()}`
-                : `Open ${getActivityTypeLabel(timerType).toLowerCase()} session`}
+              {timer.mode === 'countdown'
+                ? `${timer.targetMinutes} minute ${getActivityTypeLabel(timer.timerType).toLowerCase()}`
+                : `Open ${getActivityTypeLabel(timer.timerType).toLowerCase()} session`}
+              {timer.isRunning ? ' · keeps running if closed' : ''}
             </p>
           </div>
 
           {/* Quick presets for countdown */}
-          {timerMode === 'countdown' ? (
-            <div className="grid grid-cols-5 gap-1.5 mb-5">
+          {timer.mode === 'countdown' ? (
+            <div className="grid grid-cols-5 gap-1.5 mb-4">
               {PRESET_MINUTES.map((mins) => (
                 <button
                   key={mins}
                   type="button"
-                  disabled={isRunning}
+                  disabled={timer.isRunning}
                   onClick={() => {
-                    handleResetTimer();
-                    setTargetMinutes(mins);
+                    onUpdateTimer({
+                      ...timer,
+                      targetMinutes: mins,
+                      isRunning: false,
+                      startedAtMs: null,
+                      baseElapsedMs: 0,
+                      finishedNotified: false,
+                      dateKey: selectedDate,
+                    });
                   }}
                   className={`min-h-[42px] rounded-xl text-[13px] font-medium tabular-nums transition-colors border disabled:opacity-50 ${
-                    targetMinutes === mins
+                    timer.targetMinutes === mins
                       ? 'bg-ink text-cream border-ink'
                       : 'bg-cream border-hairline text-ink-muted hover:text-ink'
                   }`}
@@ -317,13 +353,58 @@ export function ExerciseView({
             </div>
           ) : null}
 
+          {/* Quick alarm toggles */}
+          {timer.mode === 'countdown' ? (
+            <div className="mb-4 flex items-center justify-between gap-2 text-[12px] text-ink-muted bg-cream border border-hairline rounded-xl px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                {data.profile.timerSoundEnabled || data.profile.timerVibrateEnabled ? (
+                  <Volume2 className="w-3.5 h-3.5 text-sage shrink-0" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5 text-ink-soft shrink-0" />
+                )}
+                <span className="truncate">{alarmSummary}</span>
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateProfile({ timerSoundEnabled: !data.profile.timerSoundEnabled })
+                  }
+                  className={`px-2.5 min-h-[30px] rounded-lg border text-[11.5px] font-medium transition-colors ${
+                    data.profile.timerSoundEnabled
+                      ? 'bg-sage-soft border-sage-border text-sage'
+                      : 'bg-paper border-hairline text-ink-muted'
+                  }`}
+                >
+                  Sound
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateProfile({ timerVibrateEnabled: !data.profile.timerVibrateEnabled })
+                  }
+                  className={`px-2.5 min-h-[30px] rounded-lg border text-[11.5px] font-medium transition-colors ${
+                    data.profile.timerVibrateEnabled
+                      ? 'bg-sage-soft border-sage-border text-sage'
+                      : 'bg-paper border-hairline text-ink-muted'
+                  }`}
+                >
+                  Vibrate
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={handleStartPause}
+              onClick={() => {
+                setNowMs(Date.now());
+                onStartPauseTimer(timer);
+              }}
               className="flex-1 min-h-[48px] rounded-2xl bg-sage text-cream text-[14px] font-medium hover:bg-sage-hover transition-colors flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage"
             >
-              {isRunning ? (
+              {timer.isRunning && !isComplete ? (
                 <>
                   <Pause className="w-4 h-4" />
                   <span>Pause</span>
@@ -331,31 +412,35 @@ export function ExerciseView({
               ) : (
                 <>
                   <Play className="w-4 h-4" />
-                  <span>{elapsedMs > 0 ? 'Resume' : 'Start'}</span>
+                  <span>{isComplete ? 'Restart' : elapsedMs > 0 ? 'Resume' : 'Start'}</span>
                 </>
               )}
             </button>
 
             <button
               type="button"
-              onClick={handleResetTimer}
-              disabled={elapsedMs === 0 && !isRunning}
+              onClick={onResetTimer}
+              disabled={elapsedMs === 0 && !timer.isRunning}
               aria-label="Reset timer"
               className="w-12 h-12 rounded-2xl border border-hairline-strong bg-paper text-ink flex items-center justify-center hover:bg-linen disabled:opacity-40 disabled:pointer-events-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
 
-            {elapsedMs >= 5000 && !isRunning ? (
+            {(elapsedMs >= 5000 || isComplete) && !timer.isRunning ? (
               <button
                 type="button"
-                onClick={handleSaveTimer}
+                onClick={() => onSaveTimer(timer, elapsedMs)}
                 className="min-h-[48px] px-4 rounded-2xl border border-sage-border bg-sage-soft text-sage text-[13px] font-semibold hover:bg-sage hover:text-cream transition-colors whitespace-nowrap"
               >
                 Save to log
               </button>
             ) : null}
           </div>
+
+          {timerNotice ? (
+            <p className="mt-3 text-[12px] text-ink-muted leading-snug">{timerNotice}</p>
+          ) : null}
         </section>
 
         {/* Strength Round Guide */}
@@ -370,7 +455,9 @@ export function ExerciseView({
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => setStrengthRounds((r) => Math.max(1, r - 1))}
+                onClick={() =>
+                  onUpdateStrengthState({ strengthRounds: Math.max(1, strengthRounds - 1) })
+                }
                 aria-label="Fewer rounds"
                 className="w-9 h-9 rounded-xl border border-hairline bg-cream text-ink flex items-center justify-center hover:bg-linen"
               >
@@ -381,7 +468,9 @@ export function ExerciseView({
               </span>
               <button
                 type="button"
-                onClick={() => setStrengthRounds((r) => Math.min(5, r + 1))}
+                onClick={() =>
+                  onUpdateStrengthState({ strengthRounds: Math.min(5, strengthRounds + 1) })
+                }
                 aria-label="More rounds"
                 className="w-9 h-9 rounded-xl border border-hairline bg-cream text-ink flex items-center justify-center hover:bg-linen"
               >
@@ -452,9 +541,15 @@ export function ExerciseView({
                 type="button"
                 onClick={() => {
                   setViewedPhaseId(phase.id);
-                  setStrengthRounds(phase.defaultRounds);
-                  if (!isRunning) {
-                    setTargetMinutes(phase.walkingMinutes);
+                  onUpdateStrengthState({ strengthRounds: phase.defaultRounds });
+                  if (!timer.isRunning) {
+                    onUpdateTimer({
+                      ...timer,
+                      targetMinutes: phase.walkingMinutes,
+                      baseElapsedMs: 0,
+                      startedAtMs: null,
+                      finishedNotified: false,
+                    });
                   }
                 }}
                 className={`text-left rounded-2xl p-5 border transition-colors ${

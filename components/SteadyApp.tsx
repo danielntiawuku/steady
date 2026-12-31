@@ -3,24 +3,43 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertTriangle,
   CalendarCheck,
   Footprints,
   LineChart,
   Settings,
+  Timer,
   Utensils,
 } from 'lucide-react';
 import { toDateKey } from '@/lib/date-utils';
-import { syncRemindersWithDevice } from '@/lib/reminders';
 import {
+  cancelTimerFinishNotification,
+  scheduleTimerFinishNotification,
+  syncRemindersWithDevice,
+} from '@/lib/reminders';
+import {
+  clearUndoSnapshot,
   createDefaultData,
   createEmptyDay,
+  exportTextFile,
   generateId,
-  loadAppData,
+  loadAppDataDetailed,
+  loadUndoSnapshot,
   mergeAppData,
   saveAppData,
+  saveUndoSnapshot,
 } from '@/lib/storage';
+import { getActivityTypeLabel } from '@/lib/analytics';
+import {
+  computeTimerElapsedMs,
+  getCountdownEndMs,
+  getCountdownRemainingMs,
+  isCountdownComplete,
+  playTimerAlarm,
+} from '@/lib/timer-alert';
 import type {
   ActiveTab,
+  ActiveTimerState,
   ActivityLog,
   AppData,
   DayRecord,
@@ -48,6 +67,13 @@ const NAV_ITEMS: { id: ActiveTab; label: string; icon: React.ComponentType<{ cla
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
+function formatMiniClock(totalMs: number): string {
+  const secs = Math.max(0, Math.floor(totalMs / 1000));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 export function SteadyApp() {
   const [data, setData] = useState<AppData | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
@@ -55,7 +81,20 @@ export function SteadyApp() {
   const [mealsInitialTab, setMealsInitialTab] = useState<MealSlot | 'rules'>('breakfast');
   const [toast, setToast] = useState<string | null>(null);
   const [reminderStatus, setReminderStatus] = useState<string | null>(null);
+  const [timerNotice, setTimerNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [corruptNotice, setCorruptNotice] = useState<{
+    message: string;
+    rawBackup?: string;
+  } | null>(null);
+  const [hasUndoSnapshot, setHasUndoSnapshot] = useState(false);
+  const [miniNowMs, setMiniNowMs] = useState(() => Date.now());
   const toastTimerRef = useRef<number | null>(null);
+  const dataRef = useRef<AppData | null>(null);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
 
   // Shared meal picker modal state
   const [mealModalState, setMealModalState] = useState<{
@@ -69,13 +108,43 @@ export function SteadyApp() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
-    }, 2400);
+    }, 2600);
   }, []);
+
+  const persist = useCallback((next: AppData) => {
+    void saveAppData(next).then((res) => {
+      if (!res.ok) {
+        setSaveError(res.error ?? 'Could not save this change on device storage.');
+      } else {
+        setSaveError(null);
+      }
+    });
+  }, []);
+
+  const commit = useCallback(
+    (updater: (prev: AppData) => AppData) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        persist(next);
+        return next;
+      });
+    },
+    [persist]
+  );
 
   useEffect(() => {
     let active = true;
-    loadAppData().then((loaded) => {
-      if (active) setData(loaded);
+    Promise.all([loadAppDataDetailed(), loadUndoSnapshot()]).then(([loaded, undo]) => {
+      if (!active) return;
+      setData(loaded.data);
+      setHasUndoSnapshot(Boolean(undo));
+      if (loaded.recoveredFromCorruption && loaded.errorMessage) {
+        setCorruptNotice({
+          message: loaded.errorMessage,
+          rawBackup: loaded.corruptBackupRaw,
+        });
+      }
     });
     return () => {
       active = false;
@@ -83,14 +152,53 @@ export function SteadyApp() {
     };
   }, []);
 
-  const commit = useCallback((updater: (prev: AppData) => AppData) => {
-    setData((prev) => {
-      if (!prev) return prev;
-      const next = updater(prev);
-      void saveAppData(next);
-      return next;
-    });
-  }, []);
+  // Global background-safe countdown watcher (runs across ALL tabs and catches up after app reopen/wake)
+  const isTimerRunning = Boolean(data?.activeTimer?.isRunning);
+  useEffect(() => {
+    if (!isTimerRunning) return;
+
+    const checkTimer = () => {
+      const now = Date.now();
+      setMiniNowMs(now);
+      const latest = dataRef.current;
+      const t = latest?.activeTimer;
+      if (!latest || !t || !t.isRunning) return;
+      if (t.mode === 'countdown' && isCountdownComplete(t, now) && !t.finishedNotified) {
+        const capMs = Math.max(1, t.targetMinutes) * 60 * 1000;
+        const endMs = getCountdownEndMs(t) ?? now;
+        const finishedLongAgo = now - endMs > 2 * 60 * 1000;
+        const finishedState: ActiveTimerState = {
+          ...t,
+          isRunning: false,
+          startedAtMs: null,
+          baseElapsedMs: capMs,
+          finishedNotified: true,
+        };
+        commit((prev) => ({ ...prev, activeTimer: finishedState }));
+        void cancelTimerFinishNotification();
+        // Avoid blasting a late alarm hours later if the app was reopened long after the timer ended
+        if (!finishedLongAgo) {
+          playTimerAlarm({
+            sound: latest.profile.timerSoundEnabled,
+            vibrate: latest.profile.timerVibrateEnabled,
+          });
+        }
+        showToast('Session complete! Open Exercise to save it to your log.');
+      }
+    };
+
+    const interval = window.setInterval(checkTimer, 500);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkTimer();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', checkTimer);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', checkTimer);
+    };
+  }, [isTimerRunning, commit, showToast]);
 
   const handleUpdateDay = useCallback(
     (dateKey: string, updater: (prev: DayRecord) => DayRecord) => {
@@ -163,6 +271,128 @@ export function SteadyApp() {
     [commit, showToast]
   );
 
+  const handleUpdateTimer = useCallback(
+    (next: ActiveTimerState | null) => {
+      const prevTimer = dataRef.current?.activeTimer;
+      const latestProfile = dataRef.current?.profile;
+      if (!next || !next.isRunning || next.mode !== 'countdown') {
+        void cancelTimerFinishNotification();
+      } else if (
+        latestProfile &&
+        prevTimer &&
+        prevTimer.isRunning &&
+        prevTimer.timerType !== next.timerType
+      ) {
+        const endMs = getCountdownEndMs(next);
+        if (endMs) {
+          void scheduleTimerFinishNotification(endMs, getActivityTypeLabel(next.timerType), {
+            sound: latestProfile.timerSoundEnabled,
+            vibrate: latestProfile.timerVibrateEnabled,
+          });
+        }
+      }
+      commit((prev) => ({ ...prev, activeTimer: next }));
+    },
+    [commit]
+  );
+
+  const handleStartPauseTimer = useCallback(
+    (currentOrDraft: ActiveTimerState) => {
+      const now = Date.now();
+      const latest = dataRef.current;
+      const sound = latest?.profile.timerSoundEnabled ?? true;
+      const vibrate = latest?.profile.timerVibrateEnabled ?? true;
+
+      if (currentOrDraft.isRunning && !isCountdownComplete(currentOrDraft, now)) {
+        const pausedElapsed = computeTimerElapsedMs(currentOrDraft, now);
+        const paused: ActiveTimerState = {
+          ...currentOrDraft,
+          isRunning: false,
+          startedAtMs: null,
+          baseElapsedMs: pausedElapsed,
+        };
+        commit((prev) => ({ ...prev, activeTimer: paused }));
+        void cancelTimerFinishNotification();
+        setTimerNotice('Timer paused — progress is saved.');
+      } else {
+        const restarting = isCountdownComplete(currentOrDraft, now);
+        const next: ActiveTimerState = {
+          ...currentOrDraft,
+          isRunning: true,
+          startedAtMs: now,
+          baseElapsedMs: restarting ? 0 : Math.max(0, currentOrDraft.baseElapsedMs),
+          finishedNotified: false,
+          dateKey: restarting || currentOrDraft.baseElapsedMs === 0 ? selectedDate : currentOrDraft.dateKey,
+        };
+        commit((prev) => ({ ...prev, activeTimer: next }));
+        if (next.mode === 'countdown') {
+          const endMs = getCountdownEndMs(next);
+          if (endMs) {
+            void scheduleTimerFinishNotification(endMs, getActivityTypeLabel(next.timerType), {
+              sound,
+              vibrate,
+            }).then((res) => {
+              if (res.message) setTimerNotice(res.message);
+              else if (res.scheduled) setTimerNotice('Alarm scheduled — rings even if app is closed.');
+              else setTimerNotice(null);
+            });
+          }
+        } else {
+          setTimerNotice('Stopwatch keeps counting even if you close the app.');
+        }
+      }
+    },
+    [commit, selectedDate]
+  );
+
+  const handleResetTimer = useCallback(() => {
+    void cancelTimerFinishNotification();
+    setTimerNotice(null);
+    commit((prev) => {
+      const base = prev.activeTimer;
+      return {
+        ...prev,
+        activeTimer: base
+          ? {
+              ...base,
+              isRunning: false,
+              startedAtMs: null,
+              baseElapsedMs: 0,
+              finishedNotified: false,
+              dateKey: selectedDate,
+            }
+          : null,
+      };
+    });
+  }, [commit, selectedDate]);
+
+  const handleSaveTimer = useCallback(
+    (timer: ActiveTimerState, elapsedMs: number) => {
+      const minutes = Math.max(1, Math.round(elapsedMs / 60000));
+      handleAddActivity({
+        date: timer.dateKey || selectedDate,
+        type: timer.timerType,
+        minutes,
+        note: timer.mode === 'countdown' ? `${timer.targetMinutes} min session timer` : 'Stopwatch session',
+      });
+      handleResetTimer();
+    },
+    [handleAddActivity, handleResetTimer, selectedDate]
+  );
+
+  const handleUpdateStrengthState = useCallback(
+    (patch: { checkedStrengthMoves?: string[]; strengthRounds?: number }) => {
+      commit((prev) => ({
+        ...prev,
+        ...(patch.checkedStrengthMoves !== undefined
+          ? { checkedStrengthMoves: patch.checkedStrengthMoves }
+          : {}),
+        ...(patch.strengthRounds !== undefined ? { strengthRounds: patch.strengthRounds } : {}),
+      }));
+    },
+    [commit]
+  );
+
   const handleSaveMeasurement = useCallback(
     (entry: Omit<Measurement, 'id' | 'createdAt'>, editId?: string) => {
       commit((prev) => {
@@ -208,42 +438,112 @@ export function SteadyApp() {
         if (!prev) return prev;
         const reminders = prev.reminders.map((r) => (r.id === id ? { ...r, ...patch } : r));
         const next = { ...prev, reminders };
-        void saveAppData(next);
+        persist(next);
         void syncRemindersWithDevice(reminders).then((res) => {
           setReminderStatus(res.message);
         });
         return next;
       });
     },
-    []
+    [persist]
   );
 
   const handleUpdateProfile = useCallback(
     (patch: Partial<Profile>) => {
-      commit((prev) => ({
-        ...prev,
-        profile: { ...prev.profile, ...patch },
-      }));
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextProfile = { ...prev.profile, ...patch };
+        const next = { ...prev, profile: nextProfile };
+        persist(next);
+
+        // If alarm preferences change during a running countdown, refresh its native notification channel
+        if (
+          ('timerSoundEnabled' in patch || 'timerVibrateEnabled' in patch) &&
+          next.activeTimer?.isRunning &&
+          next.activeTimer.mode === 'countdown'
+        ) {
+          const endMs = getCountdownEndMs(next.activeTimer);
+          if (endMs) {
+            void scheduleTimerFinishNotification(
+              endMs,
+              getActivityTypeLabel(next.activeTimer.timerType),
+              {
+                sound: nextProfile.timerSoundEnabled,
+                vibrate: nextProfile.timerVibrateEnabled,
+              }
+            );
+          }
+        }
+        return next;
+      });
       showToast('Preferences saved');
     },
-    [commit, showToast]
+    [persist, showToast]
   );
 
   const handleRestoreBackup = useCallback(
     (incoming: AppData, mode: 'merge' | 'replace') => {
-      commit((prev) => (mode === 'merge' ? mergeAppData(prev, incoming) : incoming));
-      showToast(mode === 'merge' ? 'Backup merged into journal' : 'Backup restored');
+      const prev = dataRef.current;
+      if (!prev) return;
+      if (mode === 'replace') {
+        void saveUndoSnapshot(prev).then(() => setHasUndoSnapshot(true));
+        void cancelTimerFinishNotification();
+        setData(incoming);
+        persist(incoming);
+        showToast('Backup restored (undo available)');
+        return;
+      }
+      const merged = mergeAppData(prev, incoming);
+      setData(merged);
+      persist(merged);
+      showToast('Backup merged into journal');
     },
-    [commit, showToast]
+    [persist, showToast]
   );
 
   const handleResetAll = useCallback(() => {
+    const prev = dataRef.current;
+    if (prev) {
+      void saveUndoSnapshot(prev).then(() => setHasUndoSnapshot(true));
+    }
+    void cancelTimerFinishNotification();
     const fresh = createDefaultData();
     setData(fresh);
-    void saveAppData(fresh);
+    persist(fresh);
     setSelectedDate(toDateKey());
-    showToast('Journal reset');
-  }, [showToast]);
+    showToast('Journal reset (undo available in Settings)');
+  }, [persist, showToast]);
+
+  const handleUndoLastChange = useCallback(() => {
+    void loadUndoSnapshot().then((snapshot) => {
+      if (!snapshot) {
+        setHasUndoSnapshot(false);
+        showToast('No previous snapshot found');
+        return;
+      }
+      void cancelTimerFinishNotification();
+      setData(snapshot);
+      persist(snapshot);
+      void clearUndoSnapshot().then(() => setHasUndoSnapshot(false));
+      showToast('Restored previous journal snapshot');
+    });
+  }, [persist, showToast]);
+
+  const handleDownloadCorruptRaw = () => {
+    if (!corruptNotice?.rawBackup) return;
+    void exportTextFile(
+      `steady-raw-recovery-${toDateKey()}.txt`,
+      corruptNotice.rawBackup,
+      'text/plain',
+      'Steady Raw Recovery Data'
+    ).then((res) => {
+      if (res.method === 'failed') {
+        showToast('Raw copy remains saved safely in device storage.');
+      } else {
+        showToast(`Recovery file ready (${res.filename})`);
+      }
+    });
+  };
 
   if (!data) {
     return (
@@ -258,6 +558,13 @@ export function SteadyApp() {
 
   const currentDay = data.days[selectedDate] ?? createEmptyDay(selectedDate);
   const activitiesForDay = data.activities.filter((a) => a.date === selectedDate);
+  const miniTimer = data.activeTimer;
+  const showMiniTimer = Boolean(miniTimer?.isRunning && activeTab !== 'exercise');
+  const miniClockMs = miniTimer
+    ? miniTimer.mode === 'countdown'
+      ? getCountdownRemainingMs(miniTimer, miniNowMs)
+      : computeTimerElapsedMs(miniTimer, miniNowMs)
+    : 0;
 
   return (
     <div className="min-h-screen bg-cream text-ink flex flex-col">
@@ -295,18 +602,80 @@ export function SteadyApp() {
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => setMealModalState({ open: true, slot: 'lunch', customMode: false })}
-            className="min-h-[40px] px-4 rounded-xl bg-sage text-cream text-[13px] font-medium hover:bg-sage-hover transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage"
-          >
-            Log meal
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {showMiniTimer && miniTimer ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab('exercise')}
+                className="min-h-[38px] px-3 rounded-xl bg-sage-soft border border-sage-border text-sage text-[12.5px] font-mono font-semibold tabular-nums flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Timer className="w-3.5 h-3.5 shrink-0" />
+                <span>{formatMiniClock(miniClockMs)}</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => setMealModalState({ open: true, slot: 'lunch', customMode: false })}
+              className="min-h-[40px] px-3.5 lg:px-4 rounded-xl bg-sage text-cream text-[13px] font-medium hover:bg-sage-hover transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage"
+            >
+              Log meal
+            </button>
+          </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 lg:pt-8 pb-28 lg:pb-12">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pt-8 lg:pb-12">
+        {saveError ? (
+          <div
+            role="alert"
+            className="mb-4 rounded-2xl bg-danger-soft border border-danger/30 px-4 py-3 flex items-start justify-between gap-3 text-[13px] text-danger"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{saveError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveError(null)}
+              className="text-[12px] font-semibold underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+
+        {corruptNotice ? (
+          <div
+            role="alert"
+            className="mb-4 rounded-2xl bg-morning-soft border border-morning/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[13px] text-ink"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-morning shrink-0 mt-0.5" />
+              <span>{corruptNotice.message}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {corruptNotice.rawBackup ? (
+                <button
+                  type="button"
+                  onClick={handleDownloadCorruptRaw}
+                  className="min-h-[34px] px-3 rounded-lg bg-paper border border-hairline-strong text-[12px] font-medium"
+                >
+                  Download raw copy
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setCorruptNotice(null)}
+                className="min-h-[34px] px-2 text-[12px] font-medium text-ink-muted hover:text-ink"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -350,8 +719,15 @@ export function SteadyApp() {
               <ExerciseView
                 data={data}
                 selectedDate={selectedDate}
+                timerNotice={timerNotice}
                 onAddActivity={handleAddActivity}
                 onDeleteActivity={handleDeleteActivity}
+                onUpdateTimer={handleUpdateTimer}
+                onStartPauseTimer={handleStartPauseTimer}
+                onResetTimer={handleResetTimer}
+                onSaveTimer={handleSaveTimer}
+                onUpdateStrengthState={handleUpdateStrengthState}
+                onUpdateProfile={handleUpdateProfile}
               />
             ) : null}
 
@@ -371,9 +747,11 @@ export function SteadyApp() {
               <SettingsView
                 data={data}
                 reminderStatusMessage={reminderStatus}
+                hasUndoSnapshot={hasUndoSnapshot}
                 onUpdateReminder={handleUpdateReminder}
                 onUpdateProfile={handleUpdateProfile}
                 onRestoreBackup={handleRestoreBackup}
+                onUndoLastChange={handleUndoLastChange}
                 onResetAll={handleResetAll}
                 onNotify={showToast}
               />
